@@ -1,7 +1,11 @@
-/target
-/local
-/mqtt-broker/tls
-*flamegraph.svg
-mqtt-broker/logs
-.DS_Store
+target
+logs
 config.toml
+
+local
+tls
+*.db
+
+flamegraph.svg
+.ropeproject
+.DS_Store
