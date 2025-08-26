@@ -11,8 +11,9 @@
     [X] Non-embedable Client library.
     [] Embeddable Client library.
     [] Sync Client library.
-    [X] Client Authentication.
-    [] Broker bridging.
+    [X] Username/Password based client authentication.
+    [] Mutual cert authentication (TLS).
+    [] Broker bridging (depends on mutal cert auth).
     [X] TLS connections.
     [] mTLS connections.
     [X] Server configuration file.

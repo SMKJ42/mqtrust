@@ -8,29 +8,38 @@ The primary goal of this repository is to provide a robust MQTT Broker / Client 
 
 -   MQTT v3.1.1
 -   TLS connections
--   Client & client initiated QoS level downgrading.
--   In memory Disconnected sessions.
--   Client initiated session cleaning.
+-   Pub & Sub client QoS level downgrading.
+    -   If a packet is only QoS1, the subscription can only be <= QoS1
+    -   If a topic has a max QoS1, the subscription can only be <= QoS1
+-   Session persistance in memory.
 
 ### Currently does not Support:
 
 -   MQTT v5
 -   MQTT-SN (v1.2)
--   On disk Disconnected sessions.
 -   Client authentication.
 -   Client authoriziation.
 -   Creating topics at program initialization (Client must Pub before other clients can Sub).
 -   Broker bridging (I am delaying this until I decide on how to scale the broker network).
 
-### Features:
-
--   Event logging.
-
 ### Docker
+
+#### Run pre-built image
 
 ```bash
 docker pull registry.gitlab.com/skmj421/mqtrust:latest
 docker run -p 1883:1883 -p 8883:8883 registry.gitlab.com/skmj421/mqtrust:latest
 ```
 
-### Compiling
+#### Build your own image
+
+```bash
+git clone git@gitlab.com:skmj421/mqtrust.git
+```
+
+Ensure the docker daemon is running, then:
+
+```bash
+docker build -t mqtrust:local
+docker run mqtrust:local
+```
