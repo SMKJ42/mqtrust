@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File},
+    fs::{self},
     path::Path,
 };
 
@@ -11,14 +11,9 @@ pub struct MqttEnv {
 
 impl MqttEnv {
     pub fn init(self) -> Self {
-        if self.config.should_log_file() || self.config.should_log_console() {
-            BrokerLogger::new(&self.config)
-                .init(self.config.log_level())
-                .unwrap();
-            if self.config.should_log_file() {
-                init_log_fs();
-            }
-        }
+        BrokerLogger::new(&self.config)
+            .init(self.config.log_level())
+            .unwrap();
 
         self
     }
@@ -44,38 +39,6 @@ impl MqttEnv {
     // I dont like that this function takes ownership and moves it to the config. However, after the env is initialized, all we SHOULD need is the config.
     pub fn config(self) -> MqttConfig {
         self.config
-    }
-}
-
-const FILE_CREATE_ERR: &str = "Could not create file: ";
-
-pub fn init_log_fs() {
-    let path = Path::new("logs");
-
-    if !fs::exists(path).expect("Could not initialize Log files") {
-        fs::create_dir(path).expect("Could not create logs directory");
-
-        let path = path.to_path_buf();
-
-        let debug = path.join("debug.log");
-        if let Err(err) = File::create(&debug) {
-            // debug does not print to the console, so print the error message to the console to provide error information.
-            log::error!("{FILE_CREATE_ERR}{}\n\t{err}", debug.display());
-        }
-
-        let error = path.join("error.log");
-        if let Err(err) = File::create(&error) {
-            log::debug!("{FILE_CREATE_ERR}{}\n\t{err}", error.display());
-            log::error!("{FILE_CREATE_ERR}{}", error.display());
-        }
-
-        let main = path.join("main.log");
-        if let Err(err) = File::create(&main) {
-            log::debug!("{FILE_CREATE_ERR}{}\n\t{err}", error.display());
-            log::error!("{FILE_CREATE_ERR}{}", error.display());
-        }
-
-        log::info!("Initialized log directory.")
     }
 }
 
