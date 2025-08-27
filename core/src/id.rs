@@ -46,7 +46,7 @@ impl IdGenerator {
     /// Returns the next available Id and marks the current Id as taken
     pub fn next_id(&mut self) -> Option<u16> {
         self.get_next_id().inspect(|&idx| {
-            self.set_id(idx);
+            self.register(idx);
         })
     }
 
@@ -63,7 +63,7 @@ impl IdGenerator {
                 return None;
             }
 
-            if !self.is_set(curr_id) {
+            if !self.registered(curr_id) {
                 self.last = curr_id;
                 return Some(curr_id);
             }
@@ -82,14 +82,14 @@ impl IdGenerator {
     }
 
     /// internal use for iterating through the Ids.
-    pub fn is_set(&self, idx: u16) -> bool {
+    pub fn registered(&self, idx: u16) -> bool {
         let target_byte: u16 = target_byte(idx);
         let target_bit = target_bit(idx);
         self.id_table[target_byte as usize].bitand(target_bit) == target_bit
     }
 
     /// registers an Id as taken.
-    pub fn set_id(&mut self, idx: u16) {
+    pub fn register(&mut self, idx: u16) {
         let target_byte: u16 = target_byte(idx);
         let target_bit = target_bit(idx);
         self.id_table[target_byte as usize].bitor_assign(target_bit);
