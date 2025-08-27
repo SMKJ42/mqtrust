@@ -12,7 +12,7 @@ pub struct MqttEnv {
 impl MqttEnv {
     pub fn init(self) -> Self {
         BrokerLogger::new(&self.config)
-            .init(self.config.log_level())
+            .init(self.config.logger.level())
             .unwrap();
 
         self

@@ -3,20 +3,25 @@ use core::str;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     join,
     net::TcpListener,
-    sync::{Mutex, RwLock},
+    sync::Mutex,
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{
+    rustls::{
+        self,
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    },
+    TlsAcceptor,
+};
 
 use mqtt_core::{
     err::server::{self, ServerError},
     io::read_packet_with_timeout,
     qos::{QosLevel, SubAckQoS},
-    topic::{TopicFilterResult, TopicName},
+    topic::TopicFilterResult,
     v4::{
         ConnAckPacket, ConnectPacket, MqttPacket, PingRespPacket, PubAckPacket, PubCompPacket,
         PublishPacket, SubAckPacket, UnsubAckPacket,
@@ -27,8 +32,8 @@ use mqtt_core::{
 use crate::{
     config::MqttConfig,
     router::Subscriptions,
-    session::{ActiveSession, AuthManager, DisconnectedSessions},
-    topic::{subscribe_to_topic_filter, ServerTopics},
+    session::{active::ActiveSession, auth::AuthManager, disconnected::DisconnectedSessions},
+    topic::ServerTopics,
 };
 
 const MAX_LINGER: u64 = 100;
@@ -39,7 +44,7 @@ pub struct MqttBroker {
     config: MqttConfig,
     // Mutex is only locked when first obtaining a broadcast receiver handle, or when a topic is added or removed.
     // Should this be a tokio mutex or a std mutex? I don't think contention will be terribly high...
-    topics: Arc<RwLock<ServerTopics>>,
+    topics: ServerTopics,
     // Mutex is only locked when a client disconnects or connects.
     // Should this be a tokio mutex or a std mutex? Contention will probably be higher than topics though...
     dc_sessions: Arc<Mutex<DisconnectedSessions>>,
@@ -50,22 +55,19 @@ impl MqttBroker {
     /// Creates a new MqttServer instance holding a mutex to topics and a mutex to disconnected sessions.
     pub fn new(config: MqttConfig) -> Self {
         MqttBroker {
-            auth_manager: AuthManager::new(config.user_db_connection()),
-            topics: Arc::new(RwLock::new(ServerTopics::new(
-                config.max_queued_messages(),
-                config.default_qos(),
-            ))),
+            auth_manager: AuthManager::new(config.connection.user_db_connection()),
+            topics: ServerTopics::new(config.broker.max_queued_messages(), config.broker.max_qos()),
             config,
             dc_sessions: Arc::new(Mutex::new(DisconnectedSessions::new())),
         }
     }
 
     pub async fn start(self) {
-        let addr = self.config.addr();
+        let addr = self.config.connection.addr();
         let listener = TcpListener::bind(&addr).await.unwrap();
         log::info!("Server listening at: {}", addr);
 
-        if self.config.tls_enabled() {
+        if self.config.connection.tls_enabled() {
             self.start_tls(listener).await;
         } else {
             self.start_plaintext(listener).await;
@@ -111,7 +113,7 @@ impl MqttBroker {
 
         log::info!(
             "Initialized TLS on TCP listener at addr: {}",
-            server.config.addr()
+            server.config.connection.addr()
         );
 
         loop {
@@ -137,70 +139,44 @@ impl MqttBroker {
         S: AsyncReadExt + AsyncWrite + Unpin + Send + 'static,
     {
         let server = self.clone();
-        tokio::spawn(async move { handle_client(&server, &mut stream, addr).await });
+        tokio::spawn(async move { server.handle_client(&mut stream, addr).await });
     }
 
-    /// Sends  to the broadcast channel for the given TopicName.
-    ///
-    /// ## Error result
-    ///
-    /// Attempts to send a value to all active [Receiver] handles, returning it back if it could not be sent.
-    ///
-    /// A successful send occurs when there is at least one active [Receiver] handle.
-    /// An unsuccessful send would be one where all associated [Receiver] handles have already been dropped.
-    /// If we encounter an error, it is intended that we ignore the error.
-    async fn publish_to_topic(&self, topic: &TopicName, packet: Arc<PublishPacket>) {
-        let mut topics = self.topics.write().await;
-        match topics.topic_mut(topic) {
-            Some(topic) => {
-                // only fails when there are no receivers to be written to.
-                // This is inteded behavior, so ignore the error and do not propogate.
-                let _ = topic.channel().send(packet);
+    /// Handle a single TCP client connection event loop.
+    async fn handle_client<S: AsyncReadExt + AsyncWrite + Unpin>(
+        self: &Arc<Self>,
+        stream: &mut S,
+        addr: SocketAddr,
+    ) {
+        match create_session(self, stream, addr).await {
+            Ok(Some(mut session)) => {
+                let exit_status = start_session(&mut session, self.topics(), stream).await;
+
+                if let Err(exit_err) = exit_status {
+                    log::error!("{exit_err} - {addr:?} closing connection...");
+
+                    // If the session encounters an error, the error should close the connection.
+                    let pub_to_server_fut = publish_will(&session, self.topics());
+                    let dc_sessions_fut = self.dc_sessions.lock();
+
+                    let (_, mut dc_sessions) = join!(pub_to_server_fut, dc_sessions_fut);
+
+                    dc_sessions.add_session(session.into());
+                } else {
+                    log::info!("Gracefully closing connection: {:?}", addr)
+                }
             }
-            None => {
-                topics.create_topic(packet.topic().clone());
+            Ok(None) => {
+                // This path is for PING packets with no established client session.
+            }
+            Err(err) => {
+                log::error!("{err}")
             }
         }
     }
 
-    fn topics(&self) -> &Arc<RwLock<ServerTopics>> {
+    fn topics(&self) -> &ServerTopics {
         &self.topics
-    }
-
-    async fn publish_will(&self, session: &ActiveSession) {
-        if let Some(will) = session.will().clone() {
-            let mut packet = PublishPacket::new(
-                will.will_topic(),
-                Bytes::copy_from_slice(will.will_message().as_bytes()),
-            );
-
-            match will.will_qos() {
-                QosLevel::AtMostOnce => {}
-                QosLevel::AtLeastOnce => {
-                    // Packet Id is not used when forwarding to mailbox. safe to set to 0
-                    packet.set_qos_atleastonce(0);
-                }
-                QosLevel::ExactlyOnce => {
-                    // Packet Id is not used when forwarding to mailbox. safe to set to 0
-                    packet.set_qos_exactlyonce(0);
-                }
-            }
-
-            if will.will_retain() {
-                let retain_fut = self.retain_message(packet.clone());
-                let pub_fut = self.publish_to_topic(packet.topic(), Arc::new(packet.clone()));
-
-                join!(retain_fut, pub_fut);
-            } else {
-                self.publish_to_topic(packet.topic(), Arc::new(packet.clone()))
-                    .await;
-            }
-        }
-    }
-
-    async fn retain_message(&self, packet: PublishPacket) {
-        let mut topics = self.topics.write().await;
-        topics.retain_message(packet);
     }
 
     async fn clean_expired_sessions(&self) {
@@ -208,44 +184,35 @@ impl MqttBroker {
     }
 }
 
-/// Handle a single TCP client connection event loop.
-async fn handle_client<S: AsyncReadExt + AsyncWrite + Unpin>(
-    server: &Arc<MqttBroker>,
-    stream: &mut S,
-    addr: SocketAddr,
-) {
-    match create_session(server, stream, addr).await {
-        Ok(Some(mut session)) => {
-            let exit_status = handle_session(server, stream, &mut session).await;
-            close_session(server, session.clone(), addr, exit_status).await;
+async fn publish_will(session: &ActiveSession, server_topics: &ServerTopics) {
+    if let Some(will) = session.will().clone() {
+        let mut packet = PublishPacket::new(
+            will.will_topic(),
+            Bytes::copy_from_slice(will.will_message().as_bytes()),
+        );
+
+        match will.will_qos() {
+            QosLevel::AtMostOnce => {}
+            QosLevel::AtLeastOnce => {
+                // Packet Id is not used when forwarding to mailbox. safe to set to 0
+                packet.set_qos_atleastonce(0);
+            }
+            QosLevel::ExactlyOnce => {
+                // Packet Id is not used when forwarding to mailbox. safe to set to 0
+                packet.set_qos_exactlyonce(0);
+            }
         }
-        Ok(None) => {
-            // This path is for PING packets with no established client session.
+
+        if will.will_retain() {
+            let retain_fut = server_topics.retain_message(packet.clone());
+            let pub_fut = server_topics.publish_to_topic(packet.topic(), Arc::new(packet.clone()));
+
+            join!(retain_fut, pub_fut);
+        } else {
+            server_topics
+                .publish_to_topic(packet.topic(), Arc::new(packet.clone()))
+                .await;
         }
-        Err(err) => {
-            log::error!("{err}")
-        }
-    }
-}
-
-async fn close_session(
-    server: &Arc<MqttBroker>,
-    session: ActiveSession,
-    addr: SocketAddr,
-    exit_status: Result<(), ServerError>,
-) {
-    if let Err(err) = exit_status {
-        log::error!("Error {err} - {addr:?} closing connection...");
-
-        // If the session encounters an error, the error should close the connection.
-        let pub_to_server_fut = server.publish_will(&session);
-        let dc_sessions_fut = server.dc_sessions.lock();
-
-        let (_, mut dc_sessions) = join!(pub_to_server_fut, dc_sessions_fut);
-
-        dc_sessions.add_session(session.into());
-    } else {
-        log::info!("Gracefully closing connection: {:?}", addr)
     }
 }
 
@@ -278,7 +245,7 @@ async fn handle_connect_packet<S: AsyncWriteExt + AsyncReadExt + Unpin>(
         } else {
             // The client requested to resume from a client's prior history.
             connack.set_session_present(true);
-            session = dc_session.into_active(packet)?;
+            session = dc_session.into_active(packet);
         }
     } else {
         // The server does not have any session history.
@@ -327,7 +294,7 @@ async fn create_session<S: AsyncWrite + AsyncReadExt + Unpin>(
 
                             MqttPacket::Connect(packet) => {
                                 // return Ok(Some( handle_connect().await));
-                                return handle_connect_packet(packet, &server.dc_sessions, server.config.require_auth(), &server.auth_manager, stream, addr).await.map(Some);
+                                return handle_connect_packet(packet, &server.dc_sessions, server.config.client.require_auth(), &server.auth_manager, stream, addr).await.map(Some);
                             }
                             _ => {
                                 return Err(ServerError::new(
@@ -348,10 +315,10 @@ async fn create_session<S: AsyncWrite + AsyncReadExt + Unpin>(
 }
 
 /// Handle a MQTT client connection event loop after CONNECT packet receipt.
-async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
-    server: &Arc<MqttBroker>,
-    mut stream: &mut S,
+async fn start_session<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut ActiveSession,
+    server_topics: &ServerTopics,
+    mut stream: &mut S,
 ) -> Result<(), ServerError> {
     let mut subscriptions = Subscriptions::new();
 
@@ -371,8 +338,14 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
                 session.update_last_read();
             }
 
-            let should_shutdown =
-                handle_packet(server, &mut stream, session, &mut subscriptions, packet).await?;
+            let should_shutdown = handle_packet(
+                session,
+                server_topics,
+                &mut stream,
+                &mut subscriptions,
+                packet,
+            )
+            .await?;
 
             if should_shutdown {
                 return Ok(());
@@ -441,9 +414,9 @@ async fn handle_session<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// If the client disconnects gracefully return Ok(true), else returns Ok(false).
 async fn handle_packet<S: AsyncRead + AsyncWrite + Unpin>(
-    server: &Arc<MqttBroker>,
-    stream: &mut S,
     session: &mut ActiveSession,
+    server_topics: &ServerTopics,
+    stream: &mut S,
     subscriptions: &mut Subscriptions,
     packet: MqttPacket,
 ) -> Result<bool, ServerError> {
@@ -461,15 +434,9 @@ async fn handle_packet<S: AsyncRead + AsyncWrite + Unpin>(
             for topic in packet.topic_filters() {
                 match topic {
                     TopicFilterResult::Ok(sub) => {
-                        let topics = server.topics().read().await;
-                        if subscribe_to_topic_filter(
-                            stream,
-                            topics.iter(),
-                            session,
-                            subscriptions,
-                            &sub,
-                        )
-                        .await?
+                        if server_topics
+                            .subscribe_to_topic_filter(stream, session, subscriptions, &sub)
+                            .await?
                         {
                             resp.push(sub.qos().into());
                         } else {
@@ -492,7 +459,7 @@ async fn handle_packet<S: AsyncRead + AsyncWrite + Unpin>(
             // The retain flag has different meanings in the context which side is receiving the packet.
             // Therefore, the retain flag should be reset after the effects are handled by the broker.
             if packet.retain() {
-                server.retain_message(packet.clone()).await;
+                server_topics.retain_message(packet.clone()).await;
             }
 
             packet.set_retain(false);
@@ -520,11 +487,11 @@ async fn handle_packet<S: AsyncRead + AsyncWrite + Unpin>(
                     // if the server fails to respond, we want to fail the rest of the function, this
                     // allows the client to force a retry attempt on successive PUBLISH packets.
                     stream.write_all(&buf).await?;
-                    server.publish_to_topic(&topic, arc_packet).await;
+                    server_topics.publish_to_topic(&topic, arc_packet).await;
                 }
                 QosLevel::AtMostOnce => {
                     let arc_packet = Arc::new(packet);
-                    let _ = server
+                    let _ = server_topics
                         .publish_to_topic(&arc_packet.topic().clone(), arc_packet)
                         .await;
                 }
@@ -549,7 +516,7 @@ async fn handle_packet<S: AsyncRead + AsyncWrite + Unpin>(
                 stream
                     .write_all(&PubCompPacket::new(in_packet.id()).encode())
                     .await?;
-                server
+                server_topics
                     .publish_to_topic(&forw_packet.topic().clone(), forw_packet)
                     .await;
             } else {

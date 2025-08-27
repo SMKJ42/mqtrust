@@ -24,11 +24,17 @@ The primary goal of this repository is to provide a robust MQTT Broker / Client 
 
 ### Docker
 
+Currently MQTrusT reads config from a config file built at the FIRST runtime. You can modify this file inside the docker container, OR build the container yourself and insert your own config file.
+
+Configuring the broker from envirnment variables is planned, but not supported.
+
 #### Run pre-built image
+
+Plaintext
 
 ```bash
 docker pull registry.gitlab.com/skmj421/mqtrust:latest
-docker run -p 1883:1883 -p 8883:8883 registry.gitlab.com/skmj421/mqtrust:latest
+docker run -p 0.0.0.0:1883:1883 registry.gitlab.com/skmj421/mqtrust:latest
 ```
 
 #### Build your own image

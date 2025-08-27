@@ -103,7 +103,7 @@ impl BrokerLogger {
 
         Self {
             path,
-            should_console_log: config.should_console_log(),
+            should_console_log: config.logger.should_console_log(),
         }
     }
 

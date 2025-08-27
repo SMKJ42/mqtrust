@@ -1,6 +1,6 @@
 use core::net::Ipv4Addr;
 
-use std::{fs::File, io::Read, net::IpAddr, path::Path, str::FromStr};
+use std::{fs::File, io::Read, net::IpAddr, path::Path};
 
 use log::LevelFilter;
 use mqtt_core::qos::QosLevel;
@@ -8,49 +8,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize, Default)]
 pub struct MqttConfig {
-    connection: Connection,
-    users: Users,
-    logger: Logger,
-    broker: Broker,
-}
-
-impl MqttConfig {
-    pub fn addr(&self) -> String {
-        self.connection.ip.to_string() + ":" + &self.connection.port.to_string()
-    }
-
-    pub fn tls_enabled(&self) -> bool {
-        self.connection.tls
-    }
-
-    pub fn should_console_log(&self) -> bool {
-        self.logger.console
-    }
-
-    pub fn require_auth(&self) -> bool {
-        self.users.authenticate
-    }
-
-    pub fn max_queued_messages(&self) -> usize {
-        self.broker.max_queued_messages
-    }
-
-    pub fn default_qos(&self) -> QosLevel {
-        self.broker.default_qos
-    }
-
-    pub fn user_db_connection(&self) -> &str {
-        &self.connection.db_connection
-    }
-
-    pub fn log_level(&self) -> LevelFilter {
-        LevelFilter::from_str(&self.logger.level).unwrap_or_else(|_| {
-            panic!(
-                "Invalid log level provided: {}. Accepted levels are: Off, Error, Warn, Info, Debug",
-                self.logger.level
-            )
-        })
-    }
+    pub connection: Connection,
+    pub client: Client,
+    pub logger: Logger,
+    pub broker: Broker,
 }
 
 impl TryFrom<&Path> for MqttConfig {
@@ -86,7 +47,7 @@ impl TryFrom<&Path> for MqttConfig {
         }
 
         // warn for sending plaintext credentials.
-        if config.users.authenticate && !config.connection.tls {
+        if config.client.authenticate && !config.connection.tls {
             log::warn!("Requiring client to send credentials in the clear. Please change the configuration if this is not intended.")
         }
 
@@ -95,7 +56,7 @@ impl TryFrom<&Path> for MqttConfig {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Connection {
+pub struct Connection {
     #[serde(default = "default_false")]
     tls: bool,
     #[serde(default = "default_ip")]
@@ -117,17 +78,38 @@ impl Default for Connection {
     }
 }
 
+impl Connection {
+    /// Returns <ip>:<port>
+    pub fn addr(&self) -> String {
+        self.ip.to_string() + ":" + &self.port.to_string()
+    }
+
+    pub fn tls_enabled(&self) -> bool {
+        self.tls
+    }
+
+    pub fn user_db_connection(&self) -> &str {
+        &self.db_connection
+    }
+}
+
 #[derive(Deserialize, Serialize)]
-pub struct Users {
+pub struct Client {
     #[serde(default = "default_false")]
     authenticate: bool,
 }
 
-impl Default for Users {
+impl Default for Client {
     fn default() -> Self {
         Self {
             authenticate: default_false(),
         }
+    }
+}
+
+impl Client {
+    pub fn require_auth(&self) -> bool {
+        self.authenticate
     }
 }
 
@@ -136,7 +118,7 @@ pub struct Logger {
     #[serde(default = "default_true")]
     console: bool,
     #[serde(default = "default_log_level")]
-    level: String,
+    level: LevelFilter,
 }
 
 impl Default for Logger {
@@ -148,20 +130,40 @@ impl Default for Logger {
     }
 }
 
+impl Logger {
+    pub fn should_console_log(&self) -> bool {
+        self.console
+    }
+
+    pub fn level(&self) -> log::LevelFilter {
+        self.level
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Broker {
     #[serde(default = "default_queue_size")]
     max_queued_messages: usize,
-    #[serde(default = "default_qos")]
-    default_qos: QosLevel,
+    #[serde(default = "max_qos")]
+    max_qos: QosLevel,
 }
 
 impl Default for Broker {
     fn default() -> Self {
         Self {
             max_queued_messages: default_queue_size(),
-            default_qos: default_qos(),
+            max_qos: max_qos(),
         }
+    }
+}
+
+impl Broker {
+    pub fn max_queued_messages(&self) -> usize {
+        self.max_queued_messages
+    }
+
+    pub fn max_qos(&self) -> QosLevel {
+        self.max_qos
     }
 }
 
@@ -185,14 +187,14 @@ fn default_db_conn() -> String {
     "user.db".to_string()
 }
 
-fn default_log_level() -> String {
-    String::from("trace")
+fn default_log_level() -> LevelFilter {
+    LevelFilter::Trace
 }
 
 fn default_queue_size() -> usize {
     128
 }
 
-fn default_qos() -> QosLevel {
+fn max_qos() -> QosLevel {
     QosLevel::ExactlyOnce
 }
