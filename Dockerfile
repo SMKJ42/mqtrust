@@ -12,7 +12,7 @@ RUN curl https://sh.rustup.rs -sSf | sh -s -- -y && \
     . "$HOME/.cargo/env" && \
     cargo --version
 
-# Set up environment and build app
+# seems redundant but fixes path issues from curl install
 ENV PATH="/root/.cargo/bin:$PATH"
 
 WORKDIR /app
