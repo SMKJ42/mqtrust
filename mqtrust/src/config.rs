@@ -23,11 +23,7 @@ impl MqttConfig {
         self.connection.tls
     }
 
-    pub fn should_log_file(&self) -> bool {
-        self.logger.file
-    }
-
-    pub fn should_log_console(&self) -> bool {
+    pub fn should_console_log(&self) -> bool {
         self.logger.console
     }
 
@@ -139,8 +135,6 @@ impl Default for Users {
 pub struct Logger {
     #[serde(default = "default_true")]
     console: bool,
-    #[serde(default = "default_true")]
-    file: bool,
     #[serde(default = "default_log_level")]
     level: String,
 }
@@ -149,7 +143,6 @@ impl Default for Logger {
     fn default() -> Self {
         Self {
             console: default_true(),
-            file: default_true(),
             level: default_log_level(),
         }
     }

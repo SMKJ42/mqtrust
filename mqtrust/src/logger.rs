@@ -1,6 +1,7 @@
 use std::{
-    fs::{self},
+    fs::{self, File, OpenOptions},
     io::Write,
+    path::PathBuf,
 };
 
 use colored::*;
@@ -10,8 +11,8 @@ use time::{format_description::FormatItem, OffsetDateTime};
 use crate::config::MqttConfig;
 
 pub struct BrokerLogger {
-    write_file: bool,
-    write_console: bool,
+    path: PathBuf,
+    should_console_log: bool,
 }
 
 const TIMESTAMP_FORMAT_UTC: &[FormatItem] = time::macros::format_description!(
@@ -30,94 +31,79 @@ impl log::Log for BrokerLogger {
                 .format(TIMESTAMP_FORMAT_UTC)
                 .expect("Logger could not format the UTC time. It is likely that your system does not support UTC.");
 
-            let colorized_level_string = match record.level() {
-                Level::Error => format!("{:<5}", record.level().to_string())
-                    .red()
-                    .to_string(),
-                Level::Warn => format!("{:<5}", record.level().to_string())
-                    .yellow()
-                    .to_string(),
-                Level::Info => format!("{:<5}", record.level().to_string())
-                    .cyan()
-                    .to_string(),
-                Level::Debug => format!("{:<5}", record.level().to_string())
-                    .purple()
-                    .to_string(),
-                Level::Trace => format!("{:<5}", record.level().to_string())
-                    .normal()
-                    .to_string(),
-            };
-
-            if self.write_console {
-                self.log_console(record, &colorized_level_string, &timestamp);
+            if self.should_console_log {
+                self.log_console(record, &timestamp);
             }
 
-            if self.write_file {
-                self.log_file(record, &colorized_level_string, &timestamp);
-            }
+            self.log_file(record, &timestamp);
         }
     }
 
     fn flush(&self) {}
 }
 
-impl BrokerLogger {
-    fn log_file(&self, record: &Record, colorized_level_string: &str, timestamp: &str) {
-        // col delim is ';' row delim is ';\n'
-        let log_string = format!("{};{};{};\n", record.level(), record.args(), timestamp);
+fn colorized_level(record: &Record) -> String {
+    match record.level() {
+        Level::Error => format!("{:<5}", record.level().to_string())
+            .red()
+            .to_string(),
+        Level::Warn => format!("{:<5}", record.level().to_string())
+            .yellow()
+            .to_string(),
+        Level::Info => format!("{:<5}", record.level().to_string())
+            .cyan()
+            .to_string(),
+        Level::Debug => format!("{:<5}", record.level().to_string())
+            .purple()
+            .to_string(),
+        Level::Trace => format!("{:<5}", record.level().to_string())
+            .normal()
+            .to_string(),
+    }
+}
 
-        match record.level() {
-            Level::Trace => {
-                unimplemented!();
+impl BrokerLogger {
+    fn log_file(&self, record: &Record, timestamp: &str) {
+        match OpenOptions::new().append(true).open(&self.path) {
+            Ok(mut log_file) => {
+                let log_string = format!(
+                    "{}\t{}\t{}",
+                    record.level().as_str(),
+                    record.args(),
+                    timestamp,
+                );
+
+                if let Err(err) = writeln!(log_file, "{log_string}") {
+                    eprintln!("Failed to write log: {err}");
+                }
             }
-            Level::Debug => match fs::OpenOptions::new().append(true).open("logs/debug.log") {
-                Ok(mut file) => {
-                    file.write_all(log_string.as_bytes()).unwrap();
-                }
-                Err(err) => {
-                    let err = format!("{colorized_level_string} - Could not write Debug message to logs/debug.log\n\t{err}\n\t\t{}\n - {timestamp};", record.args().to_string().split(";").next().unwrap());
-                    eprintln!("{err}");
-                }
-            },
-            Level::Error => {
-                match fs::OpenOptions::new().append(true).open("logs/error.log") {
-                    Ok(mut file) => {
-                        file.write_all(log_string.as_bytes()).unwrap();
-                    }
-                    Err(err) => {
-                        let err = format!("{} - Could not write Debug message to logs/error.log\n\t{err}\n\t\t{}\n - {timestamp};", Level::Debug.to_string().purple(), record.args().to_string().split(";").next().unwrap());
-                        log::debug!("{err}");
-                    }
-                }
-                // promote the log to a higher level
-            }
-            Level::Warn | Level::Info => {
-                match fs::OpenOptions::new().append(true).open("logs/main.log") {
-                    Ok(mut file) => {
-                        file.write_all(log_string.as_bytes()).unwrap();
-                    }
-                    Err(err) => {
-                        let err = format!("{} - Could not write Debug message to logs/main.log\n\t{err}\n\t\t{}\n - {timestamp};", Level::Error.as_str().red(), record.args().to_string().split(";").next().unwrap());
-                        log::error!("{err}");
-                    }
-                }
+            Err(err) => {
+                println!("Failed to open log file: {err}")
             }
         }
     }
 
-    fn log_console(&self, record: &Record, colorized_level_string: &str, timestamp: &str) {
+    fn log_console(&self, record: &Record, timestamp: &str) {
         println!(
-            "{colorized_level_string} - {} - {timestamp};",
+            "{}\t{}\t{}",
+            &colorized_level(record),
             record.args(),
+            timestamp,
         );
     }
 }
 
 impl BrokerLogger {
     pub fn new(config: &MqttConfig) -> Self {
+        let path = ["logs"].iter().collect::<PathBuf>();
+
+        if !fs::exists(&path).expect("Check file permissions.") {
+            File::create(&path).expect("Could not create log file.");
+        }
+
         Self {
-            write_file: config.should_log_file(),
-            write_console: config.should_log_console(),
+            path,
+            should_console_log: config.should_console_log(),
         }
     }
 
